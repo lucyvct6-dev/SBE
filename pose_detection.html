@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 人體骨架即時偵測</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    margin: 0; padding: 20px; background: #101827; color: white;
+    font-family: "Microsoft JhengHei", sans-serif; text-align: center;
+}
+h1 { margin-bottom: 10px; color: #38bdf8; }
+.description { color: #cbd5e1; margin-bottom: 20px; }
+.container { max-width: 1000px; margin: auto; }
+.camera-box {
+    position: relative; width: 100%; background: #000;
+    border-radius: 12px; overflow: hidden;
+}
+video, canvas { display: block; width: 100%; height: auto; }
+canvas { position: absolute; top: 0; left: 0; }
+.buttons { margin: 20px 0; }
+button {
+    padding: 12px 25px; margin: 5px; border: none; border-radius: 8px;
+    font-size: 16px; cursor: pointer; color: white;
+}
+.start-btn { background: #0d9488; }
+.stop-btn { background: #dc2626; }
+button:disabled { background: #64748b; cursor: not-allowed; }
+.status { margin: 15px; color: #facc15; font-size: 16px; }
+.info {
+    background: #1e293b; border-radius: 10px; padding: 15px;
+    margin-top: 20px; text-align: left;
+}
+.info h3 { color: #38bdf8; }
+.legend { display: flex; flex-wrap: wrap; gap: 15px; }
+.legend span { font-size: 14px; }
+.green { color: #22c55e; }
+.gray { color: #9ca3af; }
+</style>
+</head>
+<body>
+<div class="container">
+    <h1>AI 人體骨架即時偵測系統</h1>
+    <p class="description">使用 Google MediaPipe 即時辨識人體 17 個關節點</p>
+
+    <div class="camera-box">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="buttons">
+        <button class="start-btn" id="startBtn">開啟攝影機</button>
+        <button class="stop-btn" id="stopBtn" disabled>停止攝影機</button>
+    </div>
+
+    <div class="status" id="status">系統尚未啟動</div>
+
+    <div class="info">
+        <h3>關節點顏色說明</h3>
+        <div class="legend">
+            <span class="green">● 綠色：信心值 ≥ 0.5</span>
+            <span class="gray">● 灰色：信心值低於 0.5</span>
+        </div>
+        <h3>辨識資訊</h3>
+        <p id="personInfo">尚未偵測到人體</p>
+    </div>
+</div>
+
+<script type="module">
+import {
+    PoseLandmarker,
+    FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const statusText = document.getElementById("status");
+const personInfo = document.getElementById("personInfo");
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
+
+let poseLandmarker = null;
+let cameraStream = null;
+let animationId = null;
+let running = false;
+
+// COCO 17 個關節點，對應 MediaPipe Pose Landmarker 33 點索引
+const cocoKeypoints = [
+    { id: 1, name: "鼻子", index: 0 },
+    { id: 2, name: "左眼", index: 2 },
+    { id: 3, name: "右眼", index: 5 },
+    { id: 4, name: "左耳", index: 7 },
+    { id: 5, name: "右耳", index: 8 },
+    { id: 6, name: "左肩", index: 11 },
+    { id: 7, name: "右肩", index: 12 },
+    { id: 8, name: "左手肘", index: 13 },
+    { id: 9, name: "右手肘", index: 14 },
+    { id: 10, name: "左手腕", index: 15 },
+    { id: 11, name: "右手腕", index: 16 },
+    { id: 12, name: "左髖", index: 23 },
+    { id: 13, name: "右髖", index: 24 },
+    { id: 14, name: "左膝", index: 25 },
+    { id: 15, name: "右膝", index: 26 },
+    { id: 16, name: "左腳踝", index: 27 },
+    { id: 17, name: "右腳踝", index: 28 }
+];
+
+// 骨架連接關係，使用 COCO 17 點編號（從 1 開始）
+const connections = [
+    [1, 2], [2, 4], [1, 3], [3, 5],
+    [6, 7],
+    [6, 8], [8, 10],
+    [7, 9], [9, 11],
+    [6, 12], [7, 13],
+    [12, 13],
+    [12, 14], [14, 16],
+    [13, 15], [15, 17]
+];
+
+async function initializePose() {
+    statusText.textContent = "正在載入 AI 人體辨識模型...";
+
+    const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+
+    poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: {
+            modelAssetPath:
+                "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+            delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    statusText.textContent = "AI 模型載入完成，等待開啟攝影機";
+}
+
+async function startCamera() {
+    try {
+        startBtn.disabled = true;
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+            throw new Error("瀏覽器不支援攝影機，請使用 HTTPS 或 localhost 開啟網頁。");
+        }
+
+        if (!poseLandmarker) {
+            await initializePose();
+        }
+
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+                facingMode: "user",
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            },
+            audio: false
+        });
+
+        video.srcObject = cameraStream;
+        await video.play();
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+
+        running = true;
+        stopBtn.disabled = false;
+        statusText.textContent = "攝影機已啟動，正在偵測人體...";
+        detectPose();
+    } catch (error) {
+        console.error(error);
+        statusText.textContent = "無法啟動：" + error.message;
+        startBtn.disabled = false;
+
+        if (cameraStream) {
+            cameraStream.getTracks().forEach(track => track.stop());
+            cameraStream = null;
+        }
+    }
+}
+
+function detectPose() {
+    if (!running) return;
+
+    if (video.readyState >= 2) {
+        const results = poseLandmarker.detectForVideo(video, performance.now());
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        if (results.landmarks && results.landmarks.length > 0) {
+            drawSkeleton(results.landmarks[0]);
+            personInfo.textContent = "目前偵測到 1 位人體，顯示 17 個關節點";
+            statusText.textContent = "人體辨識中...";
+        } else {
+            personInfo.textContent = "尚未偵測到人體";
+            statusText.textContent = "請站在攝影機前方";
+        }
+    }
+
+    animationId = requestAnimationFrame(detectPose);
+}
+
+function drawSkeleton(landmarks) {
+    const points = {};
+
+    cocoKeypoints.forEach(point => {
+        const landmark = landmarks[point.index];
+        const confidence = Math.max(
+            0,
+            Math.min(1, landmark.visibility ?? landmark.presence ?? 0)
+        );
+
+        points[point.id] = {
+            x: landmark.x * canvas.width,
+            y: landmark.y * canvas.height,
+            confidence,
+            visible: confidence >= 0.5
+        };
+    });
+
+    // 只連接信心值達標的關節
+    connections.forEach(([from, to]) => {
+        const p1 = points[from];
+        const p2 = points[to];
+
+        if (!p1.visible || !p2.visible) return;
+
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.strokeStyle = "#22c55e";
+        ctx.lineWidth = 4;
+        ctx.stroke();
+    });
+
+    // 繪製 17 個關節點、編號、名稱及信心值
+    cocoKeypoints.forEach(point => {
+        const p = points[point.id];
+        const color = p.visible ? "#22c55e" : "#9ca3af";
+
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        const label =
+            point.id + " " + point.name + " " + p.confidence.toFixed(2);
+
+        ctx.font = "bold 14px Microsoft JhengHei, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(0,0,0,0.85)";
+        ctx.strokeText(label, p.x + 9, p.y - 8);
+        ctx.fillStyle = color;
+        ctx.fillText(label, p.x + 9, p.y - 8);
+    });
+}
+
+function stopCamera() {
+    running = false;
+
+    if (animationId !== null) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+    }
+
+    if (cameraStream) {
+        cameraStream.getTracks().forEach(track => track.stop());
+        cameraStream = null;
+    }
+
+    video.srcObject = null;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    statusText.textContent = "攝影機已停止";
+    personInfo.textContent = "尚未偵測到人體";
+}
+
+startBtn.addEventListener("click", startCamera);
+stopBtn.addEventListener("click", stopCamera);
+</script>
+</body>
+</html>
